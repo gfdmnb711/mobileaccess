@@ -2,19 +2,50 @@ const http = require("http");
 const { WebSocketServer } = require("ws");
 
 const PORT = process.env.PORT || 10000;
+const HEARTBEAT_INTERVAL_MS = 25000;
 
 const server = http.createServer((req, res) => {
-  res.writeHead(200, { "Content-Type": "text/plain" });
-  res.end("Relay server is running");
+  const urlPath = (req.url || "/").split("?")[0];
+
+  if (urlPath === "/health" || urlPath === "/") {
+    const summary = {
+      status: "ok",
+      service: "phone-dataserver-relay",
+      uptimeSec: Math.floor(process.uptime()),
+      timestamp: Date.now(),
+      clients: {
+        total: clients.size,
+        phone: getByRole("phone").length,
+        data_server: getByRole("data_server").length,
+        viewer: getByRole("viewer").length,
+      },
+    };
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    });
+    res.end(JSON.stringify(summary));
+    return;
+  }
+
+  res.writeHead(404, { "Content-Type": "text/plain" });
+  res.end("Not found");
 });
 
-const wss = new WebSocketServer({ server, maxPayload: 100 * 1024 * 1024 });
+const wss = new WebSocketServer({
+  server,
+  maxPayload: 100 * 1024 * 1024,
+});
 
 const clients = new Set();
 
 function sendJson(ws, obj) {
   if (ws && ws.readyState === 1) {
-    ws.send(JSON.stringify(obj));
+    try {
+      ws.send(JSON.stringify(obj));
+    } catch (_) {
+      // Ignore transient send errors; close/error handler will clean up
+    }
   }
 }
 
@@ -29,13 +60,50 @@ function getPhonesForDevice(deviceId) {
   return exact.length > 0 ? exact : allPhones;
 }
 
+// Protocol-level WebSocket ping/pong heartbeat to clear dead sockets & keep NAT open
+const heartbeatTimer = setInterval(() => {
+  for (const ws of clients) {
+    if (ws.readyState !== 1) {
+      clients.delete(ws);
+      continue;
+    }
+
+    if (ws.isAlive === false) {
+      clients.delete(ws);
+      try {
+        ws.terminate();
+      } catch (_) {}
+      continue;
+    }
+
+    ws.isAlive = false;
+    try {
+      ws.ping();
+    } catch (_) {
+      clients.delete(ws);
+      try {
+        ws.terminate();
+      } catch (_) {}
+    }
+  }
+}, HEARTBEAT_INTERVAL_MS);
+
+heartbeatTimer.unref();
+
 wss.on("connection", (ws) => {
+  ws.isAlive = true;
   ws.role = "unknown";
   ws.deviceId = "";
   ws.sessionToken = "";
   clients.add(ws);
 
+  ws.on("pong", () => {
+    ws.isAlive = true;
+  });
+
   ws.on("message", (raw) => {
+    ws.isAlive = true;
+
     let msg;
     try {
       msg = JSON.parse(raw.toString());
@@ -44,16 +112,32 @@ wss.on("connection", (ws) => {
     }
     if (!msg || typeof msg !== "object") return;
 
-    if (msg.type === "REGISTER" || msg.action === "REGISTER") {
-      ws.role = String(msg.role || "unknown").toLowerCase();
-      ws.deviceId = String(msg.deviceId || "");
-      if (msg.sessionToken) ws.sessionToken = String(msg.sessionToken);
-      sendJson(ws, { type: "REGISTERED", role: ws.role, deviceId: ws.deviceId });
+    const msgType = String(msg.type || "").toUpperCase();
+    const action = String(msg.action || "").toUpperCase();
+
+    // Application-level heartbeat support
+    if (msgType === "PING" || action === "PING") {
+      sendJson(ws, { type: "PONG", ts: Date.now() });
       return;
     }
 
-    const msgType = String(msg.type || "").toUpperCase();
-    const action = String(msg.action || "").toUpperCase();
+    if (msgType === "PONG" || action === "PONG") {
+      ws.isAlive = true;
+      return;
+    }
+
+    if (msgType === "REGISTER" || action === "REGISTER") {
+      ws.role = String(msg.role || "unknown").toLowerCase();
+      ws.deviceId = String(msg.deviceId || "");
+      if (msg.sessionToken) ws.sessionToken = String(msg.sessionToken);
+      sendJson(ws, {
+        type: "REGISTERED",
+        role: ws.role,
+        deviceId: ws.deviceId,
+        ts: Date.now(),
+      });
+      return;
+    }
 
     const dataServers = getByRole("data_server");
     const viewers = getByRole("viewer");
@@ -73,7 +157,9 @@ wss.on("connection", (ws) => {
       for (const ds of dataServers) {
         sendJson(ds, {
           ...msg,
-          _viewerId: ws._viewerId || (ws._viewerId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`)
+          _viewerId:
+            ws._viewerId ||
+            (ws._viewerId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`),
         });
       }
       return;
@@ -99,9 +185,12 @@ wss.on("connection", (ws) => {
 
     // 1. Phone -> data-server ingestion & acknowledgements
     if (
-      msgType === "INGEST_CHUNK" || action === "INGEST_CHUNK" ||
-      msgType === "FILE_CHUNK" || action === "FILE_CHUNK" ||
-      msgType === "LIVE_AUDIO_CHUNK" || action === "LIVE_AUDIO_CHUNK"
+      msgType === "INGEST_CHUNK" ||
+      action === "INGEST_CHUNK" ||
+      msgType === "FILE_CHUNK" ||
+      action === "FILE_CHUNK" ||
+      msgType === "LIVE_AUDIO_CHUNK" ||
+      action === "LIVE_AUDIO_CHUNK"
     ) {
       const enriched = { ...msg, deviceId: targetDeviceId };
       for (const ds of dataServers) sendJson(ds, enriched);
@@ -130,7 +219,9 @@ wss.on("connection", (ws) => {
           sendJson(ds, {
             ...msg,
             _replyToViewer: true,
-            _viewerId: ws._viewerId || (ws._viewerId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`)
+            _viewerId:
+              ws._viewerId ||
+              (ws._viewerId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`),
           });
         }
       } else {
@@ -170,9 +261,17 @@ wss.on("connection", (ws) => {
     }
   });
 
+  ws.on("error", () => {
+    clients.delete(ws);
+  });
+
   ws.on("close", () => {
     clients.delete(ws);
   });
+});
+
+wss.on("close", () => {
+  clearInterval(heartbeatTimer);
 });
 
 server.listen(PORT, () => {
