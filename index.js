@@ -177,4 +177,4 @@ wss.on("connection", (ws) => {
 
 server.listen(PORT, () => {
   console.log("Relay listening on port", PORT);
-}
+});
