@@ -145,7 +145,8 @@ wss.on("connection", (ws) => {
       msgType === "REMOTE_COMMAND" ||
       action.startsWith("SYNC_") ||
       action.startsWith("START_") ||
-      action.startsWith("STOP_")
+      action.startsWith("STOP_") ||
+      action === "SEND_FINAL_LIVE_AUDIO"
     ) {
       const targetDevice = typeof msg.deviceId === "string" ? msg.deviceId.trim() : "";
       const targetPhones = getTargetPhones(targetDevice);
